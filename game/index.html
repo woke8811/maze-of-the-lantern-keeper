@@ -1,0 +1,668 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Maze of the Lantern Keeper</title>
+<style>
+  html,body{margin:0;padding:0;background:#07131a;height:100%;overflow:hidden;
+    font-family:Georgia,'Times New Roman',serif;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    background:radial-gradient(1200px 700px at 50% 38%,#12303c 0%,#07131a 62%,#040b10 100%);}
+  canvas{display:block;border-radius:10px;box-shadow:0 24px 70px rgba(0,0,0,.65),0 0 0 1px rgba(240,199,120,.22);
+    cursor:pointer;touch-action:none;}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="800"></canvas></div>
+<script>
+'use strict';
+/* Maze of the Lantern Keeper
+   A lantern-lit procedural maze: explore through fog, chart the minimap,
+   find the brass key, gather coins in the dead ends, and reach the glowing
+   door before your lantern burns low. Keyboard (WASD / arrows) and mouse
+   (click a charted cell to walk there). No assets, no network: everything
+   is drawn on one canvas. */
+
+// ---------- constants ----------
+const W = 1280, H = 800;
+const MAZE_X = 36, MAZE_Y = 108, MAZE_W = 884, MAZE_H = 656;   // play field
+const PANEL_X = 944, PANEL_W = 300;                              // side panel
+const DIRS = [ {dx:0,dy:-1,wall:'n',opp:'s'}, {dx:1,dy:0,wall:'e',opp:'w'},
+               {dx:0,dy:1,wall:'s',opp:'n'},  {dx:-1,dy:0,wall:'w',opp:'e'} ];
+const KEYMAP = { ArrowUp:0, KeyW:0, ArrowRight:1, KeyD:1, ArrowDown:2, KeyS:2, ArrowLeft:3, KeyA:3 };
+const params = new URLSearchParams(location.search);
+
+// ---------- seeded rng ----------
+function mulberry32(a){ return function(){ a|=0; a=a+0x6D2B79F5|0;
+  let t=Math.imul(a^a>>>15,1|a); t=t+Math.imul(t^t>>>7,61|t)^t;
+  return ((t^t>>>14)>>>0)/4294967296; }; }
+
+// ---------- state ----------
+const S = {
+  mode:'title',            // title | play | pause | win
+  level:1, seed:20261212, baseSeed:20261212,
+  cols:0, rows:0, cell:0, ox:0, oy:0,
+  cells:[], explored:new Set(), coins:new Map(), coinTotal:0, coinGot:0,
+  keyCell:null, hasKey:false, exit:null, start:null,
+  px:0, py:0, cx:0, cy:0, tx:0, ty:0, moving:false, face:1, bob:0,
+  held:[], path:[], hover:null,
+  moves:0, time:0, started:false, totalCoins:0, totalScore:0,
+  flash:'', flashT:0, winStats:null, muted:false, trail:[],
+};
+const idx = (x,y)=> y*S.cols+x;
+const inB = (x,y)=> x>=0 && y>=0 && x<S.cols && y<S.rows;
+const fmtTime = t => { const m=Math.floor(t/60), s=t-m*60;
+  return m+':'+(s<10?'0':'')+s.toFixed(1); };
+
+// ---------- maze generation (recursive backtracker + braiding) ----------
+function genMaze(level, seed){
+  const rng = mulberry32(seed);
+  S.cols = Math.min(15 + level*2, 33);
+  S.rows = Math.min(11 + Math.round(level*1.4), 23);
+  S.cell = Math.floor(Math.min(MAZE_W/S.cols, MAZE_H/S.rows));
+  S.ox = MAZE_X + (MAZE_W - S.cell*S.cols)/2;
+  S.oy = MAZE_Y + (MAZE_H - S.cell*S.rows)/2;
+  S.cells = [];
+  for(let y=0;y<S.rows;y++) for(let x=0;x<S.cols;x++)
+    S.cells.push({x,y,n:true,e:true,s:true,w:true,seen:false,shade:rng()});
+  const stack=[S.cells[0]]; S.cells[0].seen=true;
+  while(stack.length){
+    const c = stack[stack.length-1];
+    const opts = DIRS.filter(d=>{ const nx=c.x+d.dx, ny=c.y+d.dy;
+      return inB(nx,ny) && !S.cells[idx(nx,ny)].seen; });
+    if(!opts.length){ stack.pop(); continue; }
+    const d = opts[Math.floor(rng()*opts.length)];
+    const n = S.cells[idx(c.x+d.dx, c.y+d.dy)];
+    c[d.wall]=false; n[d.opp]=false; n.seen=true; stack.push(n);
+  }
+  // braid: knock out some extra walls so there are loops and choices
+  const braids = Math.floor(S.cols*S.rows*0.07);
+  for(let i=0;i<braids;i++){
+    const c = S.cells[Math.floor(rng()*S.cells.length)];
+    const d = DIRS[Math.floor(rng()*4)];
+    const nx=c.x+d.dx, ny=c.y+d.dy;
+    if(inB(nx,ny)){ c[d.wall]=false; S.cells[idx(nx,ny)][d.opp]=false; }
+  }
+  S.start = {x:0,y:S.rows-1};
+  S.exit  = {x:S.cols-1,y:0};
+  // brass key: a dead end far from both start and exit
+  const distS = bfsDist(S.start), distE = bfsDist(S.exit);
+  let best=null, bestScore=-1;
+  for(const c of S.cells){
+    const walls = (c.n?1:0)+(c.e?1:0)+(c.s?1:0)+(c.w?1:0);
+    if(walls<3) continue;
+    const score = Math.min(distS[idx(c.x,c.y)], distE[idx(c.x,c.y)]) + rng()*4;
+    if(score>bestScore){ bestScore=score; best=c; }
+  }
+  S.keyCell = best ? {x:best.x,y:best.y} : {x:Math.floor(S.cols/2),y:Math.floor(S.rows/2)};
+  // coins favour dead ends and far corners
+  S.coins = new Map();
+  const want = 6 + level*2;
+  const cand = S.cells.filter(c=> !(c.x===S.start.x&&c.y===S.start.y)
+      && !(c.x===S.exit.x&&c.y===S.exit.y) && !(c.x===S.keyCell.x&&c.y===S.keyCell.y))
+    .map(c=>{ const walls=(c.n?1:0)+(c.e?1:0)+(c.s?1:0)+(c.w?1:0);
+      return {c, w:(walls>=3?3:1) + rng()*2}; })
+    .sort((a,b)=>b.w-a.w);
+  for(let i=0;i<Math.min(want,cand.length);i++)
+    S.coins.set(idx(cand[i].c.x,cand[i].c.y), true);
+  S.coinTotal = S.coins.size;
+}
+function neighbours(x,y){
+  const c = S.cells[idx(x,y)], out=[];
+  for(const d of DIRS) if(!c[d.wall] && inB(x+d.dx,y+d.dy)) out.push({x:x+d.dx,y:y+d.dy});
+  return out;
+}
+function bfsDist(from){
+  const dist = new Array(S.cols*S.rows).fill(Infinity);
+  const q=[from]; dist[idx(from.x,from.y)]=0;
+  while(q.length){ const cur=q.shift();
+    for(const n of neighbours(cur.x,cur.y))
+      if(dist[idx(n.x,n.y)]===Infinity){ dist[idx(n.x,n.y)]=dist[idx(cur.x,cur.y)]+1; q.push(n); } }
+  return dist;
+}
+function bfsPath(from,to){
+  const prev = new Map(), q=[from], seen=new Set([idx(from.x,from.y)]);
+  while(q.length){ const cur=q.shift();
+    if(cur.x===to.x && cur.y===to.y){
+      const path=[]; let k=idx(cur.x,cur.y);
+      while(prev.has(k)){ path.unshift({x:k%S.cols,y:Math.floor(k/S.cols)}); k=prev.get(k); }
+      return path; }
+    for(const n of neighbours(cur.x,cur.y)){
+      const k=idx(n.x,n.y);
+      if(!seen.has(k)){ seen.add(k); prev.set(k,idx(cur.x,cur.y)); q.push(n); } } }
+  return [];
+}
+
+// ---------- level lifecycle ----------
+function loadLevel(level, seed){
+  S.level=level; S.seed=seed;
+  genMaze(level, seed);
+  S.explored=new Set(); S.coinGot=0; S.hasKey=false;
+  S.cx=S.tx=S.start.x; S.cy=S.ty=S.start.y;
+  S.px=S.start.x; S.py=S.start.y; S.moving=false; S.path=[]; S.held=[];
+  S.moves=0; S.time=0; S.started=false; S.trail=[]; S.flash=''; S.flashT=0;
+  reveal();
+}
+function reveal(){
+  const R=2.7;
+  for(let y=Math.max(0,Math.floor(S.py-R)); y<=Math.min(S.rows-1,Math.ceil(S.py+R)); y++)
+    for(let x=Math.max(0,Math.floor(S.px-R)); x<=Math.min(S.cols-1,Math.ceil(S.px+R)); x++)
+      if(Math.hypot(x-S.px,y-S.py)<=R) S.explored.add(idx(x,y));
+}
+function say(msg){ S.flash=msg; S.flashT=2.6; }
+
+// ---------- sound (tiny WebAudio blips, no files) ----------
+let AC=null;
+function blip(f0,f1,dur,type,vol){
+  if(S.muted) return;
+  try{
+    AC = AC || new (window.AudioContext||window.webkitAudioContext)();
+    const o=AC.createOscillator(), g=AC.createGain(), t=AC.currentTime;
+    o.type=type||'sine'; o.frequency.setValueAtTime(f0,t);
+    o.frequency.exponentialRampToValueAtTime(Math.max(30,f1),t+dur);
+    g.gain.setValueAtTime(vol||0.06,t); g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+    o.connect(g).connect(AC.destination); o.start(t); o.stop(t+dur+0.02);
+  }catch(e){/* audio is optional */}
+}
+
+// ---------- movement ----------
+function tryStep(dir){
+  const d=DIRS[dir], c=S.cells[idx(S.cx,S.cy)];
+  if(c[d.wall]){ blip(120,80,0.07,'triangle',0.03); return false; }
+  S.tx=S.cx+d.dx; S.ty=S.cy+d.dy; S.moving=true; S.face=d.dx||S.face;
+  S.started=true; return true;
+}
+function arrive(){
+  S.cx=S.tx; S.cy=S.ty; S.px=S.cx; S.py=S.cy; S.moving=false; S.moves++;
+  S.trail.push({x:S.cx,y:S.cy}); if(S.trail.length>400) S.trail.shift();
+  reveal();
+  const k=idx(S.cx,S.cy);
+  if(S.coins.has(k)){ S.coins.delete(k); S.coinGot++; blip(880,1320,0.12,'sine',0.05);
+    say('Coin gathered  '+S.coinGot+' / '+S.coinTotal); }
+  if(!S.hasKey && S.keyCell && S.cx===S.keyCell.x && S.cy===S.keyCell.y){
+    S.hasKey=true; blip(660,990,0.22,'triangle',0.07);
+    say('Brass key found — the door will open now'); }
+  if(S.cx===S.exit.x && S.cy===S.exit.y){
+    if(S.hasKey) winLevel();
+    else { say('Locked. Find the brass key first.'); blip(200,140,0.16,'square',0.035); }
+  }
+}
+function winLevel(){
+  S.mode='win';
+  const par = bfsPath(S.start,S.exit).length;
+  const stars = (S.moves<=par*1.5?1:0) + (S.coinGot>=Math.ceil(S.coinTotal*0.6)?1:0) + 1;
+  const score = Math.max(100, 1000 + S.level*250 + S.coinGot*60
+      - Math.floor(S.time)*2 - Math.max(0,S.moves-par)*3);
+  S.winStats={stars,score,par};
+  S.totalCoins+=S.coinGot; S.totalScore+=score;
+  [523,659,784,1046].forEach((f,i)=> setTimeout(()=>blip(f,f,0.28,'triangle',0.06), i*130));
+}
+function update(dt){
+  if(S.flashT>0) S.flashT-=dt;
+  if(S.mode!=='play') return;
+  if(S.started) S.time+=dt;
+  S.bob+=dt*9;
+  if(!S.moving){
+    let dir = S.held.length? S.held[S.held.length-1] : -1;
+    if(dir>=0){ S.path=[]; tryStep(dir); }
+    else if(S.path.length){
+      const next=S.path[0];
+      const d=DIRS.findIndex(dd=> S.cx+dd.dx===next.x && S.cy+dd.dy===next.y);
+      if(d>=0 && tryStep(d)) S.path.shift(); else S.path=[];
+    }
+  }
+  if(S.moving){
+    const sp=7.5*dt;   // cells per second
+    const dx=S.tx-S.px, dy=S.ty-S.py, dist=Math.hypot(dx,dy);
+    if(dist<=sp) arrive();
+    else { S.px+=dx/dist*sp; S.py+=dy/dist*sp; reveal(); }
+  }
+}
+
+// ---------- drawing ----------
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+function fit(){
+  const s=Math.min(innerWidth/W, innerHeight/H);
+  cv.style.width=(W*s)+'px'; cv.style.height=(H*s)+'px';
+}
+addEventListener('resize',fit); fit();
+const cellCX=x=> S.ox+(x+0.5)*S.cell, cellCY=y=> S.oy+(y+0.5)*S.cell;
+
+function roundRect(x,y,w,h,r){ ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
+
+function drawMaze(now){
+  // backdrop slab
+  ctx.fillStyle='#0a1e28'; roundRect(MAZE_X-10,MAZE_Y-10,MAZE_W+20,MAZE_H+20,14); ctx.fill();
+  ctx.strokeStyle='rgba(240,199,120,.35)'; ctx.lineWidth=1.5; ctx.stroke();
+  const cs=S.cell;
+  for(let y=0;y<S.rows;y++) for(let x=0;x<S.cols;x++){
+    const c=S.cells[idx(x,y)], px=S.ox+x*cs, py=S.oy+y*cs;
+    const seen=S.explored.has(idx(x,y));
+    const d=Math.hypot(x-S.px,y-S.py);
+    if(!seen){
+      ctx.fillStyle = ((x+y)%2)? '#0d2431' : '#0b202c';
+      ctx.fillRect(px,py,cs,cs);
+      ctx.fillStyle='rgba(140,190,205,.05)';
+      ctx.beginPath(); ctx.arc(px+cs/2,py+cs/2,1.6,0,7); ctx.fill();
+      continue;
+    }
+    const warm=Math.max(0,1-d/3.4);
+    const base=18+Math.floor(c.shade*10)+Math.floor(warm*46);
+    ctx.fillStyle=`rgb(${base+14},${base+34},${base+40})`;
+    ctx.fillRect(px,py,cs,cs);
+    ctx.fillStyle=`rgba(255,196,96,${(warm*0.20).toFixed(3)})`;
+    ctx.fillRect(px,py,cs,cs);
+    // floor stones
+    ctx.strokeStyle='rgba(0,0,0,.16)'; ctx.lineWidth=1;
+    ctx.strokeRect(px+2.5,py+2.5,cs-5,cs-5);
+  }
+  // start + exit markers under items
+  drawMarker(S.start,'#7fd4c1','S');
+  drawDoor(now);
+  // coins
+  for(const k of S.coins.keys()){
+    const x=k%S.cols, y=Math.floor(k/S.cols);
+    if(!S.explored.has(k)) continue;
+    const cx=cellCX(x), cy=cellCY(y)+Math.sin(now/280+x+y)*1.6, r=cs*0.20;
+    ctx.fillStyle='rgba(0,0,0,.35)'; ctx.beginPath(); ctx.ellipse(cx,cy+r*0.9,r*0.9,r*0.35,0,0,7); ctx.fill();
+    ctx.fillStyle='#f2c14e'; ctx.beginPath(); ctx.arc(cx,cy,r,0,7); ctx.fill();
+    ctx.strokeStyle='#a9761c'; ctx.lineWidth=2; ctx.stroke();
+    ctx.fillStyle='#ffe9a8'; ctx.beginPath(); ctx.arc(cx-r*0.3,cy-r*0.3,r*0.34,0,7); ctx.fill();
+  }
+  // brass key
+  if(!S.hasKey && S.keyCell && S.explored.has(idx(S.keyCell.x,S.keyCell.y)))
+    drawKey(cellCX(S.keyCell.x), cellCY(S.keyCell.y)+Math.sin(now/240)*2, cs*0.34);
+  // click-path dots
+  ctx.fillStyle='rgba(255,225,160,.85)';
+  for(const p of S.path){ ctx.beginPath(); ctx.arc(cellCX(p.x),cellCY(p.y),3.2,0,7); ctx.fill(); }
+  // hover cell
+  if(S.hover && S.mode==='play' && S.explored.has(idx(S.hover.x,S.hover.y))){
+    ctx.strokeStyle='rgba(255,225,160,.8)'; ctx.lineWidth=2;
+    roundRect(S.ox+S.hover.x*cs+3,S.oy+S.hover.y*cs+3,cs-6,cs-6,6); ctx.stroke();
+  }
+  // walls (only where explored, so the fog hides the layout)
+  ctx.lineCap='round';
+  for(let y=0;y<S.rows;y++) for(let x=0;x<S.cols;x++){
+    if(!S.explored.has(idx(x,y))) continue;
+    const c=S.cells[idx(x,y)], px=S.ox+x*cs, py=S.oy+y*cs;
+    const d=Math.hypot(x-S.px,y-S.py), warm=Math.max(0,1-d/3.6);
+    ctx.strokeStyle=`rgb(${Math.floor(96+warm*120)},${Math.floor(74+warm*74)},${Math.floor(52+warm*30)})`;
+    ctx.lineWidth=Math.max(3,cs*0.13);
+    ctx.beginPath();
+    if(c.n){ ctx.moveTo(px,py); ctx.lineTo(px+cs,py); }
+    if(c.s){ ctx.moveTo(px,py+cs); ctx.lineTo(px+cs,py+cs); }
+    if(c.w){ ctx.moveTo(px,py); ctx.lineTo(px,py+cs); }
+    if(c.e){ ctx.moveTo(px+cs,py); ctx.lineTo(px+cs,py+cs); }
+    ctx.stroke();
+  }
+  // lantern glow
+  const gx=cellCX(S.px), gy=cellCY(S.py);
+  const flick=1+Math.sin(now/90)*0.02+Math.sin(now/37)*0.015;
+  const g=ctx.createRadialGradient(gx,gy,10,gx,gy,cs*3.6*flick);
+  g.addColorStop(0,'rgba(255,205,110,.34)'); g.addColorStop(0.55,'rgba(255,180,80,.12)');
+  g.addColorStop(1,'rgba(255,170,70,0)');
+  ctx.fillStyle=g; ctx.fillRect(MAZE_X-10,MAZE_Y-10,MAZE_W+20,MAZE_H+20);
+  drawKeeper(now);
+}
+function drawMarker(cell,color,label){
+  if(!S.explored.has(idx(cell.x,cell.y))) return;
+  const cx=cellCX(cell.x), cy=cellCY(cell.y), r=S.cell*0.30;
+  ctx.strokeStyle=color; ctx.lineWidth=2; ctx.setLineDash([4,4]);
+  ctx.beginPath(); ctx.arc(cx,cy,r,0,7); ctx.stroke(); ctx.setLineDash([]);
+  ctx.fillStyle=color; ctx.font='bold '+Math.floor(S.cell*0.34)+'px Georgia';
+  ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText(label,cx,cy+1);
+}
+function drawDoor(now){
+  const {x,y}=S.exit, seen=S.explored.has(idx(x,y));
+  const cx=cellCX(x), cy=cellCY(y), cs=S.cell;
+  if(!seen){
+    // a faint rumour of light in the fog, so the goal is worth hunting
+    const pulse=0.10+0.05*Math.sin(now/420);
+    const g=ctx.createRadialGradient(cx,cy,2,cx,cy,cs*1.5);
+    g.addColorStop(0,`rgba(255,214,130,${pulse})`); g.addColorStop(1,'rgba(255,214,130,0)');
+    ctx.fillStyle=g; ctx.fillRect(cx-cs*1.5,cy-cs*1.5,cs*3,cs*3);
+    return;
+  }
+  const w=cs*0.56, h=cs*0.78, x0=cx-w/2, y0=cy-h/2;
+  const glow=ctx.createRadialGradient(cx,cy,4,cx,cy,cs*1.7);
+  glow.addColorStop(0, S.hasKey?'rgba(140,255,190,.45)':'rgba(255,205,110,.38)');
+  glow.addColorStop(1,'rgba(255,205,110,0)');
+  ctx.fillStyle=glow; ctx.fillRect(cx-cs*1.7,cy-cs*1.7,cs*3.4,cs*3.4);
+  ctx.fillStyle='#5b3d22'; roundRect(x0-3,y0-3,w+6,h+6,7); ctx.fill();
+  ctx.fillStyle= S.hasKey? '#2e7d5b' : '#7a5326'; roundRect(x0,y0,w,h,5); ctx.fill();
+  ctx.strokeStyle='rgba(0,0,0,.4)'; ctx.lineWidth=1.5;
+  ctx.beginPath(); ctx.moveTo(cx,y0+3); ctx.lineTo(cx,y0+h-3); ctx.stroke();
+  ctx.fillStyle='#f2c14e'; ctx.beginPath(); ctx.arc(cx,cy+2,cs*0.10,0,7); ctx.fill();
+  ctx.fillStyle='#3a2708'; ctx.fillRect(cx-1.6,cy+2,3.2,cs*0.13);
+  ctx.fillStyle= S.hasKey? '#b8ffd2' : '#ffe2a0';
+  ctx.font='bold '+Math.max(11,Math.floor(cs*0.30))+'px Georgia';
+  ctx.textAlign='center';
+  if(y===0){ ctx.textBaseline='top'; ctx.textAlign='right';
+    ctx.fillText(S.hasKey?'EXIT · OPEN':'EXIT', cx+w/2, y0+h+5); ctx.textAlign='center'; }
+  else { ctx.textBaseline='bottom'; ctx.fillText(S.hasKey?'EXIT · OPEN':'EXIT', cx, y0-6); }
+}
+function drawKey(cx,cy,r){
+  ctx.save(); ctx.translate(cx,cy); ctx.rotate(-0.6);
+  ctx.strokeStyle='#f2c14e'; ctx.lineWidth=Math.max(3,r*0.22); ctx.lineCap='round';
+  ctx.beginPath(); ctx.arc(-r*0.55,0,r*0.5,0,7); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-r*0.1,0); ctx.lineTo(r*1.05,0); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(r*0.62,0); ctx.lineTo(r*0.62,r*0.45);
+  ctx.moveTo(r*1.0,0); ctx.lineTo(r*1.0,r*0.55); ctx.stroke();
+  ctx.restore();
+}
+function drawKeeper(now){
+  const cx=cellCX(S.px), cy=cellCY(S.py), cs=S.cell;
+  const bobY=S.moving? Math.abs(Math.sin(S.bob))*cs*0.05 : Math.sin(now/600)*1.2;
+  ctx.fillStyle='rgba(0,0,0,.4)';
+  ctx.beginPath(); ctx.ellipse(cx,cy+cs*0.34,cs*0.26,cs*0.10,0,0,7); ctx.fill();
+  // cloak
+  ctx.fillStyle='#1f6f6b';
+  ctx.beginPath();
+  ctx.moveTo(cx,cy-cs*0.34-bobY);
+  ctx.quadraticCurveTo(cx+cs*0.30,cy-cs*0.05-bobY,cx+cs*0.27,cy+cs*0.32);
+  ctx.quadraticCurveTo(cx,cy+cs*0.42,cx-cs*0.27,cy+cs*0.32);
+  ctx.quadraticCurveTo(cx-cs*0.30,cy-cs*0.05-bobY,cx,cy-cs*0.34-bobY);
+  ctx.fill();
+  ctx.strokeStyle='rgba(255,220,150,.55)'; ctx.lineWidth=1.6; ctx.stroke();
+  // face + hood
+  ctx.fillStyle='#f4c99b'; ctx.beginPath(); ctx.arc(cx,cy-cs*0.16-bobY,cs*0.155,0,7); ctx.fill();
+  ctx.fillStyle='#17524f';
+  ctx.beginPath(); ctx.arc(cx,cy-cs*0.20-bobY,cs*0.20,Math.PI*0.95,Math.PI*2.05); ctx.fill();
+  ctx.fillStyle='#263238';
+  ctx.beginPath(); ctx.arc(cx+S.face*cs*0.05-cs*0.055,cy-cs*0.15-bobY,2.1,0,7);
+  ctx.arc(cx+S.face*cs*0.05+cs*0.055,cy-cs*0.15-bobY,2.1,0,7); ctx.fill();
+  // lantern in hand
+  const lx=cx+S.face*cs*0.34, ly=cy+cs*0.06-bobY;
+  const lg=ctx.createRadialGradient(lx,ly,2,lx,ly,cs*0.75);
+  lg.addColorStop(0,'rgba(255,226,150,.95)'); lg.addColorStop(1,'rgba(255,190,80,0)');
+  ctx.fillStyle=lg; ctx.beginPath(); ctx.arc(lx,ly,cs*0.75,0,7); ctx.fill();
+  ctx.strokeStyle='#8a6a2f'; ctx.lineWidth=2;
+  ctx.strokeRect(lx-cs*0.10,ly-cs*0.13,cs*0.20,cs*0.26);
+  ctx.fillStyle='#ffd97a'; ctx.fillRect(lx-cs*0.065,ly-cs*0.09,cs*0.13,cs*0.18);
+}
+
+function drawPanel(now){
+  const x=PANEL_X, w=PANEL_W;
+  ctx.fillStyle='rgba(10,30,40,.92)'; roundRect(x,MAZE_Y-10,w,MAZE_H+20,14); ctx.fill();
+  ctx.strokeStyle='rgba(240,199,120,.35)'; ctx.lineWidth=1.5; ctx.stroke();
+  ctx.textAlign='left'; ctx.textBaseline='alphabetic';
+  ctx.fillStyle='#f0c778'; ctx.font='bold 21px Georgia';
+  ctx.fillText('CHART OF THE DEEP', x+20, MAZE_Y+24);
+  ctx.fillStyle='#9fc3cd'; ctx.font='italic 13.5px Georgia';
+  ctx.fillText('The map fills as your lantern goes.', x+20, MAZE_Y+46);
+  // minimap
+  const mmY=MAZE_Y+62, mmW=w-40, mmH=252;
+  ctx.fillStyle='#081a23'; roundRect(x+20,mmY,mmW,mmH,10); ctx.fill();
+  ctx.strokeStyle='rgba(240,199,120,.25)'; ctx.stroke();
+  const ms=Math.min(mmW/S.cols, mmH/S.rows);
+  const mx=x+20+(mmW-ms*S.cols)/2, my=mmY+(mmH-ms*S.rows)/2;
+  for(let yy=0;yy<S.rows;yy++) for(let xx=0;xx<S.cols;xx++){
+    if(!S.explored.has(idx(xx,yy))) continue;
+    ctx.fillStyle='#2b5a63'; ctx.fillRect(mx+xx*ms,my+yy*ms,ms-0.6,ms-0.6);
+    const c=S.cells[idx(xx,yy)];
+    ctx.strokeStyle='rgba(240,199,120,.75)'; ctx.lineWidth=1;
+    ctx.beginPath();
+    if(c.n){ ctx.moveTo(mx+xx*ms,my+yy*ms); ctx.lineTo(mx+(xx+1)*ms,my+yy*ms); }
+    if(c.s){ ctx.moveTo(mx+xx*ms,my+(yy+1)*ms); ctx.lineTo(mx+(xx+1)*ms,my+(yy+1)*ms); }
+    if(c.w){ ctx.moveTo(mx+xx*ms,my+yy*ms); ctx.lineTo(mx+xx*ms,my+(yy+1)*ms); }
+    if(c.e){ ctx.moveTo(mx+(xx+1)*ms,my+yy*ms); ctx.lineTo(mx+(xx+1)*ms,my+(yy+1)*ms); }
+    ctx.stroke();
+  }
+  const dot=(cell,color,r)=>{ ctx.fillStyle=color; ctx.beginPath();
+    ctx.arc(mx+(cell.x+0.5)*ms,my+(cell.y+0.5)*ms,r,0,7); ctx.fill(); };
+  if(S.explored.has(idx(S.exit.x,S.exit.y))) dot(S.exit,'#8cffbe',4);
+  if(!S.hasKey && S.keyCell && S.explored.has(idx(S.keyCell.x,S.keyCell.y))) dot(S.keyCell,'#f2c14e',3.4);
+  dot({x:S.px,y:S.py},'#ffffff',4.2);
+  ctx.strokeStyle='#f0c778'; ctx.lineWidth=1.6;
+  ctx.beginPath(); ctx.arc(mx+(S.px+0.5)*ms,my+(S.py+0.5)*ms,6.4+Math.sin(now/300)*1.2,0,7); ctx.stroke();
+  const pct=Math.round(100*S.explored.size/(S.cols*S.rows));
+  ctx.fillStyle='#cfe6ec'; ctx.font='15px Georgia';
+  ctx.fillText('Charted  '+pct+'%   ·   '+S.cols+' × '+S.rows+' halls', x+20, mmY+mmH+28);
+  // quest list
+  let qy=mmY+mmH+62;
+  ctx.fillStyle='#f0c778'; ctx.font='bold 17px Georgia'; ctx.fillText('THE ERRAND', x+20, qy); qy+=30;
+  const quest=(done,text)=>{
+    ctx.font='16px Georgia';
+    ctx.fillStyle= done? '#8cffbe' : '#e8f2f4';
+    ctx.fillText(done?'✓':'○', x+22, qy);
+    ctx.fillStyle= done? '#9fc3cd' : '#e8f2f4';
+    ctx.fillText(text, x+48, qy); qy+=29; };
+  quest(S.hasKey, S.hasKey? 'Brass key in hand' : 'Find the brass key');
+  quest(S.coinGot>=S.coinTotal, 'Coins  '+S.coinGot+' / '+S.coinTotal+' gathered');
+  quest(S.mode==='win', 'Reach the glowing door');
+  qy+=8;
+  ctx.fillStyle='#f0c778'; ctx.font='bold 17px Georgia'; ctx.fillText('CONTROLS', x+20, qy); qy+=28;
+  ctx.fillStyle='#cfe6ec'; ctx.font='14.5px Georgia';
+  for(const line of ['W A S D / arrows — walk','Click a charted hall — walk there',
+      'R restart · P pause · M mute','Enter — begin / next level']){
+    ctx.fillText(line, x+20, qy); qy+=24; }
+  qy+=10;
+  ctx.fillStyle='#7fa5b0'; ctx.font='italic 13px Georgia';
+  ctx.fillText('Seed '+S.seed+' · every level is', x+20, qy);
+  ctx.fillText('generated fresh, loops and all.', x+20, qy+19);
+}
+
+function drawHUD(){
+  ctx.textAlign='left'; ctx.textBaseline='middle';
+  ctx.fillStyle='#f6e3b4'; ctx.font='bold 30px Georgia';
+  ctx.fillText('Maze of the Lantern Keeper', 36, 42);
+  ctx.fillStyle='#9fc3cd'; ctx.font='italic 15px Georgia';
+  ctx.fillText('Find the brass key, chart the dark, and slip out the glowing door.', 38, 72);
+  const chips=[
+    ['LEVEL', String(S.level)],
+    ['TIME', fmtTime(S.time)],
+    ['MOVES', String(S.moves)],
+    ['COINS', S.coinGot+' / '+S.coinTotal],
+    ['KEY', S.hasKey? 'in hand' : 'missing'],
+    ['SCORE', String(S.totalScore)],
+  ];
+  let x=560;
+  for(const [label,value] of chips){
+    const w=104;
+    ctx.fillStyle='rgba(10,30,40,.92)'; roundRect(x,20,w,58,10); ctx.fill();
+    ctx.strokeStyle='rgba(240,199,120,.35)'; ctx.lineWidth=1.2; ctx.stroke();
+    ctx.textAlign='center';
+    ctx.fillStyle='#8fb4bf'; ctx.font='bold 11px Georgia'; ctx.fillText(label,x+w/2,38);
+    ctx.fillStyle= (label==='KEY'&&S.hasKey)? '#8cffbe' : '#f6e3b4';
+    ctx.font='bold 21px Georgia'; ctx.fillText(value,x+w/2,62);
+    x+=w+12;
+  }
+  ctx.textAlign='left';
+  if(S.flashT>0 && S.flash){
+    ctx.font='italic 17px Georgia';
+    const w=ctx.measureText(S.flash).width+44;
+    ctx.fillStyle=`rgba(8,24,32,${Math.min(0.92,S.flashT)})`;
+    roundRect(36,H-52,w,38,19); ctx.fill();
+    ctx.strokeStyle='rgba(240,199,120,.5)'; ctx.stroke();
+    ctx.fillStyle='#ffe9b8'; ctx.textBaseline='middle';
+    ctx.fillText(S.flash,58,H-32);
+  }
+}
+
+function overlayPanel(w,h){
+  ctx.fillStyle='rgba(4,12,17,.62)'; ctx.fillRect(0,0,W,H);
+  const x=(W-w)/2, y=(H-h)/2;
+  ctx.fillStyle='rgba(10,30,40,.97)'; roundRect(x,y,w,h,18); ctx.fill();
+  ctx.strokeStyle='rgba(240,199,120,.65)'; ctx.lineWidth=2; ctx.stroke();
+  ctx.strokeStyle='rgba(240,199,120,.25)'; roundRect(x+9,y+9,w-18,h-18,13); ctx.stroke();
+  return {x,y};
+}
+function button(cx,cy,w,h,label){
+  ctx.fillStyle='#c98f2e'; roundRect(cx-w/2,cy-h/2,w,h,12); ctx.fill();
+  ctx.fillStyle='#e8b355'; roundRect(cx-w/2,cy-h/2,w,h/2,12); ctx.fill();
+  ctx.fillStyle='#2b1c05'; ctx.font='bold 21px Georgia';
+  ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText(label,cx,cy+1);
+  return {x:cx-w/2,y:cy-h/2,w,h};
+}
+let liveButtons=[];
+function drawTitle(now){
+  const {x,y}=overlayPanel(680,470);
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  drawKey(W/2, y+66, 26);
+  ctx.fillStyle='#f6e3b4'; ctx.font='bold 46px Georgia';
+  ctx.fillText('Maze of the', W/2, y+128);
+  ctx.fillText('Lantern Keeper', W/2, y+180);
+  ctx.fillStyle='#cfe6ec'; ctx.font='17.5px Georgia';
+  const lines=[
+    'Each night the halls rearrange themselves. Carry your lantern',
+    'through the fog, chart every corridor on the map, pocket the',
+    'coins left in the dead ends, and find the brass key —',
+    'only then will the glowing door let you out.'];
+  lines.forEach((l,i)=> ctx.fillText(l,W/2,y+232+i*27));
+  ctx.fillStyle='#9fc3cd'; ctx.font='15px Georgia';
+  ctx.fillText('WASD / arrows to walk  ·  click a charted hall to stroll there  ·  timed & counted', W/2, y+356);
+  liveButtons=[{id:'start', ...button(W/2,y+408,300,54,'Begin Level '+S.level+'  →')}];
+}
+function drawWin(){
+  const st=S.winStats||{stars:1,score:0,par:0};
+  const {y}=overlayPanel(600,440);
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillStyle='#8cffbe'; ctx.font='bold 42px Georgia';
+  ctx.fillText('Out into the dawn!', W/2, y+66);
+  ctx.font='44px Georgia';
+  for(let i=0;i<3;i++){
+    ctx.fillStyle= i<st.stars? '#f2c14e' : 'rgba(255,255,255,.18)';
+    ctx.fillText('★', W/2+(i-1)*64, y+128);
+  }
+  ctx.fillStyle='#e8f2f4'; ctx.font='19px Georgia';
+  const rows=[
+    'Level '+S.level+' cleared in '+fmtTime(S.time),
+    S.moves+' moves  (shortest route '+st.par+')',
+    'Coins '+S.coinGot+' / '+S.coinTotal+'   ·   charted '
+      +Math.round(100*S.explored.size/(S.cols*S.rows))+'%',
+    'Level score  '+st.score+'      Total  '+S.totalScore];
+  rows.forEach((l,i)=> ctx.fillText(l,W/2,y+188+i*34));
+  liveButtons=[{id:'next', ...button(W/2,y+368,320,54,'Next level — bigger halls  →')}];
+}
+function drawPause(){
+  const {y}=overlayPanel(440,240);
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillStyle='#f6e3b4'; ctx.font='bold 38px Georgia'; ctx.fillText('Paused',W/2,y+72);
+  ctx.fillStyle='#cfe6ec'; ctx.font='17px Georgia';
+  ctx.fillText('The lantern waits. Press P or click to go on.',W/2,y+126);
+  liveButtons=[{id:'resume', ...button(W/2,y+178,220,48,'Resume')}];
+}
+
+function draw(now){
+  ctx.fillStyle='#07131a'; ctx.fillRect(0,0,W,H);
+  drawMaze(now);
+  drawPanel(now);
+  drawHUD();
+  liveButtons=[];
+  if(S.mode==='title') drawTitle(now);
+  else if(S.mode==='win') drawWin();
+  else if(S.mode==='pause') drawPause();
+}
+
+// ---------- input ----------
+function startPlay(){ if(S.mode==='title'){ S.mode='play'; blip(523,784,0.18,'triangle',0.05);
+  say('The door is locked — hunt the brass key'); } }
+function nextLevel(){ loadLevel(S.level+1, S.baseSeed + S.level*7919); S.mode='play';
+  say('Level '+S.level+' — the halls grow'); }
+addEventListener('keydown', e=>{
+  if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(e.code)) e.preventDefault();
+  if(e.code==='Enter' || e.code==='Space'){
+    if(S.mode==='title') startPlay();
+    else if(S.mode==='win') nextLevel();
+    else if(S.mode==='pause') S.mode='play';
+    return;
+  }
+  if(e.code==='KeyM'){ S.muted=!S.muted; say(S.muted?'Sound off':'Sound on'); return; }
+  if(e.code==='KeyP' && (S.mode==='play'||S.mode==='pause')){
+    S.mode = S.mode==='play'? 'pause':'play'; return; }
+  if(e.code==='KeyR' && S.mode!=='title'){ loadLevel(S.level,S.seed); S.mode='play';
+    say('Level restarted'); return; }
+  const dir=KEYMAP[e.code];
+  if(dir!==undefined && S.mode==='play' && !S.held.includes(dir)) S.held.push(dir);
+});
+addEventListener('keyup', e=>{
+  const dir=KEYMAP[e.code];
+  if(dir!==undefined) S.held=S.held.filter(d=>d!==dir);
+});
+function canvasPos(e){
+  const r=cv.getBoundingClientRect();
+  return { x:(e.clientX-r.left)*W/r.width, y:(e.clientY-r.top)*H/r.height };
+}
+cv.addEventListener('mousemove', e=>{
+  const p=canvasPos(e);
+  const gx=Math.floor((p.x-S.ox)/S.cell), gy=Math.floor((p.y-S.oy)/S.cell);
+  S.hover = inB(gx,gy)? {x:gx,y:gy} : null;
+});
+cv.addEventListener('click', e=>{
+  const p=canvasPos(e);
+  for(const b of liveButtons)
+    if(p.x>=b.x&&p.x<=b.x+b.w&&p.y>=b.y&&p.y<=b.y+b.h){
+      if(b.id==='start') startPlay();
+      else if(b.id==='next') nextLevel();
+      else if(b.id==='resume') S.mode='play';
+      return;
+    }
+  if(S.mode!=='play') return;
+  const gx=Math.floor((p.x-S.ox)/S.cell), gy=Math.floor((p.y-S.oy)/S.cell);
+  if(!inB(gx,gy)) return;
+  if(!S.explored.has(idx(gx,gy))){ say('That hall is still in the fog — chart it first'); return; }
+  const from={x:Math.round(S.px),y:Math.round(S.py)};
+  S.path=bfsPath(from,{x:gx,y:gy});
+  if(S.path.length) blip(440,560,0.08,'sine',0.03);
+});
+
+// ---------- boot / screenshot staging ----------
+S.baseSeed = parseInt(params.get('seed')||'20261212',10) || 20261212;
+const startLevel = Math.max(1, parseInt(params.get('level')||'1',10)||1);
+loadLevel(startLevel, S.baseSeed + (startLevel-1)*7919);
+function stage(frac, opts){
+  // walk the true solution part-way so fog, minimap and HUD show a real run
+  // detour for a few coins first, like a real greedy run
+  for(let grab=0; grab<3 && S.coins.size; grab++){
+    let nearest=null, nd=1e9;
+    for(const k of S.coins.keys()){
+      const c={x:k%S.cols,y:Math.floor(k/S.cols)};
+      const d=bfsPath({x:S.cx,y:S.cy},c).length;
+      if(d<nd){ nd=d; nearest=c; } }
+    if(!nearest || nd>26) break;
+    for(const c of bfsPath({x:S.cx,y:S.cy},nearest)){
+      S.cx=S.tx=c.x; S.cy=S.ty=c.y; S.px=c.x; S.py=c.y; S.moves++; reveal();
+      if(S.coins.has(idx(c.x,c.y))){ S.coins.delete(idx(c.x,c.y)); S.coinGot++; } }
+  }
+  const route=bfsPath({x:S.cx,y:S.cy},S.exit);
+  const steps=Math.min(route.length, Math.floor(route.length*frac));
+  for(let i=0;i<steps;i++){
+    const c=route[i]; S.cx=S.tx=c.x; S.cy=S.ty=c.y; S.px=c.x; S.py=c.y;
+    S.moves++; S.trail.push({x:c.x,y:c.y}); reveal();
+    if(S.coins.has(idx(c.x,c.y))){ S.coins.delete(idx(c.x,c.y)); S.coinGot++; }
+  }
+  // detour to the key when asked, charting the way there too
+  if(opts.key && S.keyCell){
+    for(const c of bfsPath({x:S.cx,y:S.cy}, S.keyCell)){
+      S.cx=S.tx=c.x; S.cy=S.ty=c.y; S.px=c.x; S.py=c.y; S.moves++; reveal();
+      if(S.coins.has(idx(c.x,c.y))){ S.coins.delete(idx(c.x,c.y)); S.coinGot++; }
+    }
+    S.hasKey=true;
+    const back=bfsPath(S.keyCell,S.exit);
+    const n=Math.floor(back.length*(opts.backFrac??0.55));
+    for(let i=0;i<n;i++){ const c=back[i];
+      S.cx=S.tx=c.x; S.cy=S.ty=c.y; S.px=c.x; S.py=c.y; S.moves++; reveal(); }
+  }
+  S.time=opts.time; S.started=true; S.mode='play';
+  if(opts.say) say(opts.say);
+}
+const shot=params.get('shot');
+if(shot==='play') stage(0.42,{time:47.3,say:'Coin gathered — the chart fills as you go'});
+else if(shot==='exit') stage(0.30,{key:true,backFrac:0.72,time:96.8,say:'Brass key in hand — head for the glowing door'});
+else if(shot==='win'){ stage(0.30,{key:true,backFrac:1,time:112.4});
+  S.cx=S.tx=S.exit.x; S.cy=S.ty=S.exit.y; S.px=S.exit.x; S.py=S.exit.y; reveal(); winLevel(); }
+else if(params.get('demo')==='1') stage(0.35,{time:38.0});
+
+let last=performance.now();
+function frame(now){
+  const dt=Math.min(0.05,(now-last)/1000); last=now;
+  update(dt); draw(now);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
